@@ -20,9 +20,8 @@ local GameTypes = require(ReplicatedStorage.MemoryMatchGameTypes)
 local MACHINE_NAME = "Memory Match"
 local START_SETTLE = 0.75
 local REVEAL_WAIT = 2.5
-local SELECT_WAIT = 1.0
-local SELECT_DELAY = 0.12
-local PAIR_DELAY = 0.2
+local SELECT_DELAY = 0.18
+local PAIR_DELAY = 0.3
 local CLEANUP_DELAY = 0.3
 
 local function getActiveBoard()
@@ -231,48 +230,29 @@ for i, pair in ipairs(pairs) do
 end
 print("pairs:", table.concat(pairParts, " "))
 
-local function selectTile(index)
-	local before = revealPackets
-	fire("SelectTile", { TileIndex = index })
-	local accepted = waitUntil(function()
-		return revealPackets > before
-	end, SELECT_WAIT)
-	task.wait(SELECT_DELAY)
-	return accepted
-end
-
-local acceptedSelects = 0
-local completedPairs = 0
-local stoppedEarly = false
+-- After RevealAll the server already has every tile marked revealed and may not
+-- send another RevealTile for SelectTile. Send pairs on fixed pacing instead of
+-- waiting for a response packet.
+local sentSelects = 0
+local sentPairs = 0
 
 for _, pair in ipairs(pairs) do
 	for _, index in ipairs({ pair[1], pair[2] }) do
 		if index ~= pendingIndex then
-			if not selectTile(index) then
-				stoppedEarly = true
-				break
-			end
-			acceptedSelects += 1
+			fire("SelectTile", { TileIndex = index })
+			sentSelects += 1
+			task.wait(SELECT_DELAY)
 		end
 	end
 
-	if stoppedEarly then
-		break
-	end
-
 	pendingIndex = nil
-	completedPairs += 1
+	sentPairs += 1
 	task.wait(PAIR_DELAY)
 end
 
-print(
-	("pairs completed: %d/%d, accepted SelectTile calls: %d%s"):format(
-		completedPairs,
-		#pairs,
-		acceptedSelects,
-		stoppedEarly and " (server stopped responding early)" or ""
-	)
-)
+print(("pairs sent: %d/%d, SelectTile calls sent: %d"):format(sentPairs, #pairs, sentSelects))
 
+-- Give the server time to resolve the final pair before Finish.
+task.wait(0.5)
 cleanupAndDisconnect()
 print("raw board finished; check chat, Honey, and items for rewards")
