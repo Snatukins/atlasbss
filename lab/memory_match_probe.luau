@@ -1,34 +1,40 @@
 --!nocheck
 -- Standalone executor probe. Not part of the Atlas build.
--- Run while a Memory Match board is open.
 --
--- ALT ONLY: this fires raw MemoryMatchEvent calls and may finish/desync the current board.
--- It answers two questions:
---   1. Does the server accept SelectTile spam for every tile without WaitingForResponse?
---   2. Does an early RevealAll return the hidden board?
+-- Safe while AtlasBSS is farming:
+--   * never opens a machine, never fires ToyEvent, never moves the character,
+--     never edits Atlas config/tasks
+--   * waits for an already-open Memory Match board, then probes it
+--   * if no board opens before WAIT_SECONDS, exits without firing anything
 --
--- If the server is authoritative, expect at most the normal flips and 0 extra tiles leaked.
--- If it trusts the client, you will see RevealTile events for indices you never clicked.
+-- ALT ONLY: once a board is open this fires raw MemoryMatchEvent calls and can
+-- finish/desync that board. Main farming resumes after the board ends.
 
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
 local MemoryMatchEvent = ReplicatedStorage.Events:WaitForChild("MemoryMatchEvent")
 local Manager = require(ReplicatedStorage.MemoryMatchManager)
 
-local active = debug.getupvalue(Manager.SetActiveGame, 2)
-if not active then
-	warn("Open a Memory Match board first")
-	return
+local WAIT_SECONDS = 120
+local POLL_INTERVAL = 0.5
+local SETTLE_SECONDS = 1
+
+local function getActiveBoard()
+	local ok, active = pcall(debug.getupvalue, Manager.SetActiveGame, 2)
+	if not ok or type(active) ~= "table" then
+		return nil
+	end
+
+	if active.Finished then
+		return nil
+	end
+
+	return active
 end
 
-if active.Finished then
-	warn("That board is already finished")
-	return
-end
-
-local numTiles = active.NumTiles or (active.NumRows * active.NumCols)
 local seen = {}
 local seenCount = 0
 local packets = {}
+local connection = nil
 
 local function onPacket(packet)
 	if type(packet) ~= "table" then
@@ -43,11 +49,45 @@ local function onPacket(packet)
 		end
 		seen[packet.TileIndex] = packet.TileType
 		print(("RevealTile %s -> %s"):format(tostring(packet.TileIndex), tostring(packet.TileType)))
-	else
-		print("event", tostring(packet.Action))
 	end
 end
 
+local function startListening()
+	if connection then
+		return
+	end
+
+	connection = MemoryMatchEvent.OnClientEvent:Connect(onPacket)
+end
+
+-- Passive wait: do not touch the game until a board is already open.
+local active = getActiveBoard()
+local deadline = os.clock() + WAIT_SECONDS
+
+if not active then
+	print(("waiting up to %ds for an open Memory Match board (Atlas keeps farming)..."):format(WAIT_SECONDS))
+	while not active and os.clock() < deadline do
+		task.wait(POLL_INTERVAL)
+		active = getActiveBoard()
+	end
+end
+
+if not active then
+	print("No Memory Match board opened; nothing was fired.")
+	return
+end
+
+startListening()
+
+-- Let the server register the Start action before sending raw probes.
+task.wait(SETTLE_SECONDS)
+active = getActiveBoard()
+if not active then
+	print("Board closed before probe started; nothing was fired.")
+	return
+end
+
+local numTiles = active.NumTiles or (active.NumRows * active.NumCols)
 print(
 	("probing %s board: %d tiles"):format(
 		tostring(active.GameType and active.GameType.Name or "unknown"),
@@ -55,19 +95,25 @@ print(
 	)
 )
 
-local conn = MemoryMatchEvent.OnClientEvent:Connect(onPacket)
-
--- Probe 1: fire SelectTile for every index without respecting client-side WaitingForResponse.
+-- Probe 1: fire SelectTile for every index without respecting WaitingForResponse.
 for index = 1, numTiles do
+	active = getActiveBoard()
+	if not active then
+		break
+	end
+
 	MemoryMatchEvent:FireServer({ Action = "SelectTile", TileIndex = index })
 	task.wait(0.05)
 end
+
 task.wait(0.75)
 print(("after SelectTile flood: %d/%d tiles revealed"):format(seenCount, numTiles))
 
--- Probe 2: ask the server to reveal all on the live board.
-MemoryMatchEvent:FireServer({ Action = "RevealAll" })
-task.wait(1)
+-- Probe 2: ask the server to reveal all while the board is still live.
+if getActiveBoard() then
+	MemoryMatchEvent:FireServer({ Action = "RevealAll" })
+	task.wait(1)
+end
 print(("after RevealAll: %d/%d tiles revealed"):format(seenCount, numTiles))
 
 -- Print the full hidden board if anything leaked.
@@ -86,4 +132,6 @@ if seenCount > 0 then
 end
 
 print(("captured %d packets"):format(#packets))
-conn:Disconnect()
+if connection then
+	connection:Disconnect()
+end
