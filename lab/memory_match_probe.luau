@@ -13,7 +13,9 @@
 -- ALT ONLY: raw MemoryMatchEvent traffic can be flagged.
 
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
-local MemoryMatchEvent = ReplicatedStorage.Events:WaitForChild("MemoryMatchEvent")
+local HttpService = game:GetService("HttpService")
+local EventsFolder = ReplicatedStorage.Events
+local MemoryMatchEvent = EventsFolder:WaitForChild("MemoryMatchEvent")
 local Manager = require(ReplicatedStorage.MemoryMatchManager)
 local GameTypes = require(ReplicatedStorage.MemoryMatchGameTypes)
 
@@ -23,6 +25,7 @@ local REVEAL_WAIT = 2.5
 local SELECT_DELAY = 0.18
 local PAIR_DELAY = 0.3
 local CLEANUP_DELAY = 0.3
+local REWARD_WAIT = 2.0
 
 local function getActiveBoard()
 	local ok, active = pcall(debug.getupvalue, Manager.SetActiveGame, 2)
@@ -93,6 +96,86 @@ task.wait(CLEANUP_DELAY)
 fire("Finish")
 task.wait(CLEANUP_DELAY)
 
+local function describe(value)
+	if type(value) == "string" or type(value) == "number" or type(value) == "boolean" then
+		return tostring(value)
+	end
+	local ok, encoded = pcall(HttpService.JSONEncode, HttpService, value)
+	if ok then
+		return encoded
+	end
+	return type(value)
+end
+
+local function decodePack(pack)
+	if type(pack) ~= "table" then
+		return describe(pack)
+	end
+	local category = pack.C or pack.Category
+	local packType = pack.T or pack.Type
+	local amount = pack.A or pack.Amount
+	local source = pack.S or pack.Source
+	return ("%s/%s x%s (source=%s)"):format(
+		tostring(category),
+		tostring(packType),
+		tostring(amount),
+		tostring(source)
+	)
+end
+
+local rewardPackets = {}
+local rewardConnections = {}
+
+local function listenRemote(name, handler)
+	local remote = EventsFolder:WaitForChild(name, 5)
+	if not remote then
+		print(("reward listener: %s missing"):format(name))
+		return
+	end
+	table.insert(rewardConnections, remote.OnClientEvent:Connect(handler))
+end
+
+listenRemote("ServerItemPackEvent", function(action, pack)
+	table.insert(rewardPackets, { action = action, pack = pack })
+	print(("reward pack: %s %s"):format(tostring(action), decodePack(pack)))
+end)
+
+listenRemote("ReceiveAlert", function(...)
+	local args = { ... }
+	local parts = {}
+	for i = 1, select("#", ...) do
+		parts[i] = describe(args[i])
+	end
+	print("alert:", table.concat(parts, " | "))
+end)
+
+local function disconnectRewardListeners()
+	for _, conn in ipairs(rewardConnections) do
+		conn:Disconnect()
+	end
+	table.clear(rewardConnections)
+end
+
+local function snapshotStats()
+	local stats = require(ReplicatedStorage.ClientStatCache):Get()
+	if type(stats) ~= "table" then
+		return nil
+	end
+	local eggs = {}
+	if type(stats.Eggs) == "table" then
+		for key, value in pairs(stats.Eggs) do
+			eggs[key] = value
+		end
+	end
+	return {
+		Honey = stats.Honey,
+		TotalHoney = stats.Totals and stats.Totals.Honey,
+		Eggs = eggs,
+	}
+end
+
+local statsBefore = snapshotStats()
+
 local seen = {}
 local seenCount = 0
 local revealPackets = 0
@@ -156,6 +239,7 @@ if seenCount < numTiles then
 	end, 1.5) then
 		print("server rejected raw Start/SelectTile; no bypass")
 		cleanupAndDisconnect()
+		disconnectRewardListeners()
 		return
 	end
 
@@ -169,6 +253,7 @@ end
 if seenCount < numTiles then
 	print(("incomplete board after RevealAll (%d/%d); aborting"):format(seenCount, numTiles))
 	cleanupAndDisconnect()
+	disconnectRewardListeners()
 	return
 end
 
@@ -193,6 +278,7 @@ end
 if #pairs * 2 ~= numTiles then
 	print(("could not pair full board (%d pairs for %d tiles); aborting"):format(#pairs, numTiles))
 	cleanupAndDisconnect()
+	disconnectRewardListeners()
 	return
 end
 
@@ -255,4 +341,42 @@ print(("pairs sent: %d/%d, SelectTile calls sent: %d"):format(sentPairs, #pairs,
 -- Give the server time to resolve the final pair before Finish.
 task.wait(0.5)
 cleanupAndDisconnect()
-print("raw board finished; check chat, Honey, and items for rewards")
+print("raw board finished; waiting for reward packets")
+
+task.wait(REWARD_WAIT)
+
+local statsAfter = snapshotStats()
+if statsBefore and statsAfter then
+	local changed = false
+
+	if statsBefore.Honey ~= statsAfter.Honey then
+		print(("Honey: %s -> %s"):format(tostring(statsBefore.Honey), tostring(statsAfter.Honey)))
+		changed = true
+	end
+	if statsBefore.TotalHoney ~= statsAfter.TotalHoney then
+		print(("Totals.Honey: %s -> %s"):format(tostring(statsBefore.TotalHoney), tostring(statsAfter.TotalHoney)))
+		changed = true
+	end
+	for key, value in pairs(statsAfter.Eggs) do
+		local old = statsBefore.Eggs[key] or 0
+		if old ~= value then
+			print(("Egg %s: %s -> %s"):format(tostring(key), tostring(old), tostring(value)))
+			changed = true
+		end
+	end
+	for key, value in pairs(statsBefore.Eggs) do
+		if statsAfter.Eggs[key] == nil then
+			print(("Egg %s removed (was %s)"):format(tostring(key), tostring(value)))
+			changed = true
+		end
+	end
+
+	if not changed then
+		print("no Honey/Egg stat changes")
+	end
+else
+	print("stat snapshot unavailable")
+end
+
+print(("reward packets received: %d"):format(#rewardPackets))
+disconnectRewardListeners()
