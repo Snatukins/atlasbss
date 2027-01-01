@@ -136,6 +136,12 @@ local function listenRemote(name, handler)
 end
 
 listenRemote("ServerItemPackEvent", function(action, pack)
+	local category = type(pack) == "table" and (pack.C or pack.Category) or nil
+	local source = type(pack) == "table" and (pack.S or pack.Source) or nil
+	-- Skip passive Atlas farming pollen/honey packets so alerts stay readable.
+	if source == nil and (category == "Pollen" or category == "Honey") then
+		return
+	end
 	table.insert(rewardPackets, { action = action, pack = pack })
 	print(("reward pack: %s %s"):format(tostring(action), decodePack(pack)))
 end)
@@ -259,15 +265,15 @@ end
 
 print(("full board: %d/%d tiles"):format(seenCount, numTiles))
 
--- Group tiles into pairs.
+-- Group tiles into tilePairs (do not shadow the global pairs function).
 local firstByType = {}
-local pairs = {}
+local tilePairs = {}
 for index = 1, numTiles do
 	local tileType = seen[index]
 	if tileType then
 		local first = firstByType[tileType]
 		if first then
-			table.insert(pairs, { first, index, tileType })
+			table.insert(tilePairs, { first, index, tileType })
 			firstByType[tileType] = nil
 		else
 			firstByType[tileType] = index
@@ -275,8 +281,8 @@ for index = 1, numTiles do
 	end
 end
 
-if #pairs * 2 ~= numTiles then
-	print(("could not pair full board (%d pairs for %d tiles); aborting"):format(#pairs, numTiles))
+if #tilePairs * 2 ~= numTiles then
+	print(("could not pair full board (%d pairs for %d tiles); aborting"):format(#tilePairs, numTiles))
 	cleanupAndDisconnect()
 	disconnectRewardListeners()
 	return
@@ -288,7 +294,7 @@ local function chanceFor(tileType)
 	return entry and (entry.Chance or 1) or 1
 end
 
-table.sort(pairs, function(a, b)
+table.sort(tilePairs, function(a, b)
 	local chanceA = chanceFor(a[3])
 	local chanceB = chanceFor(b[3])
 	if chanceA == chanceB then
@@ -299,11 +305,11 @@ end)
 
 -- If tile 1 is still the pending first pick, its pair must be completed first.
 if pendingIndex then
-	for i, pair in ipairs(pairs) do
+	for i, pair in ipairs(tilePairs) do
 		if pair[1] == pendingIndex or pair[2] == pendingIndex then
 			if i > 1 then
-				table.remove(pairs, i)
-				table.insert(pairs, 1, pair)
+				table.remove(tilePairs, i)
+				table.insert(tilePairs, 1, pair)
 			end
 			break
 		end
@@ -311,7 +317,7 @@ if pendingIndex then
 end
 
 local pairParts = {}
-for i, pair in ipairs(pairs) do
+for i, pair in ipairs(tilePairs) do
 	pairParts[i] = ("(%d,%d)=%s"):format(pair[1], pair[2], pair[3])
 end
 print("pairs:", table.concat(pairParts, " "))
@@ -322,7 +328,7 @@ print("pairs:", table.concat(pairParts, " "))
 local sentSelects = 0
 local sentPairs = 0
 
-for _, pair in ipairs(pairs) do
+for _, pair in ipairs(tilePairs) do
 	for _, index in ipairs({ pair[1], pair[2] }) do
 		if index ~= pendingIndex then
 			fire("SelectTile", { TileIndex = index })
@@ -336,7 +342,7 @@ for _, pair in ipairs(pairs) do
 	task.wait(PAIR_DELAY)
 end
 
-print(("pairs sent: %d/%d, SelectTile calls sent: %d"):format(sentPairs, #pairs, sentSelects))
+print(("pairs sent: %d/%d, SelectTile calls sent: %d"):format(sentPairs, #tilePairs, sentSelects))
 
 -- Give the server time to resolve the final pair before Finish.
 task.wait(0.5)
