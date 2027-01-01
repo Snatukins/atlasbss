@@ -201,12 +201,13 @@ local function requirementsOk(machine, stats)
 				for _, item in ipairs(req.Items) do
 					local ok, need, have = countItem(stats, item)
 					if not ok then
+						-- Keep the reason string stable (no live "have" value) so
+						-- the daemon logs the wait once instead of every poll.
 						return false, string.format(
-							"need %s %s (have %s)",
+							"need %s %s",
 							tostring(need),
-							tostring(item.Type or item.Category or "item"),
-							tostring(have)
-						)
+							tostring(item.Type or item.Category or "item")
+						), string.format("have %s", tostring(have))
 					end
 				end
 			elseif rtype == "Completed Quests" and type(req.Quests) == "table" then
@@ -773,7 +774,7 @@ local function main()
 				else
 					local readyAt = (last or 0) + (machine.cooldown or 0)
 					local blockedUntil = backoffUntil[machine.name] or 0
-					local reqOk, reqReason = requirementsOk(machine, stats)
+					local reqOk, reqReason, reqDetail = requirementsOk(machine, stats)
 					local nightBlocked = false
 					if CONFIG.NIGHT_ONLY and machine.gameType == "Night" then
 						local clockTime = Lighting.ClockTime
@@ -809,7 +810,8 @@ local function main()
 					if status == "ready" and previousStatus ~= "ready" then
 						log("%s: off cooldown", machine.name)
 					elseif string.sub(status, 1, 4) == "req:" then
-						log("%s: waiting (%s)", machine.name, string.sub(status, 5))
+						local detail = reqDetail and (" (" .. tostring(reqDetail) .. ")") or ""
+						log("%s: waiting (%s)%s", machine.name, string.sub(status, 5), detail)
 					elseif status == "day" then
 						log("%s: waiting for night", machine.name)
 					elseif status == "backoff" then
