@@ -1,22 +1,36 @@
 --!nocheck
--- Test G: validated Memory Match using raw ToyEvent, then play the board
--- without the GUI. SelectTile is accepted past 3 chances, so keep picking
--- until at least one pair is matched (normal 3 pairs if a match is found early).
+-- Test G2: pick an off-cooldown Memory Match machine, validate it with
+-- ToyEvent, then play the raw board and force at least one matched pair.
 -- ALT ONLY: raw ToyEvent/MemoryMatchEvent traffic can be flagged.
 
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local Workspace = game:GetService("Workspace")
 local EventsFolder = ReplicatedStorage.Events
 local MemoryMatchEvent = EventsFolder:WaitForChild("MemoryMatchEvent")
 local ToyEvent = EventsFolder:WaitForChild("ToyEvent")
 local Manager = require(ReplicatedStorage.MemoryMatchManager)
 local GameTypes = require(ReplicatedStorage.MemoryMatchGameTypes)
 
-local MACHINE_NAME = "Memory Match"
-local GAME_TYPE = "Basic"
-local MAX_PAIRS = 7
+local MACHINE_NAMES = {
+	"Memory Match",
+	"Mega Memory Match",
+	"Night Memory Match",
+	"Extreme Memory Match",
+	"Winter Memory Match",
+}
+local FALLBACK_GAME_TYPES = {
+	["Memory Match"] = "Basic",
+	["Mega Memory Match"] = "BadgeGuild",
+	["Night Memory Match"] = "Night",
+	["Extreme Memory Match"] = "35Zone",
+	["Winter Memory Match"] = "Winter",
+}
+local MAX_PAIRS = 10
 
-local typeInfo = GameTypes[GAME_TYPE]
-local numTiles = typeInfo.NumRows * typeInfo.NumCols
+local machineName = nil
+local gameType = nil
+local typeInfo = nil
+local numTiles = 0
 
 local function getActiveBoard()
 	local ok, active = pcall(debug.getupvalue, Manager.SetActiveGame, 2)
@@ -106,11 +120,19 @@ if alertEvent then
 	end)
 end
 
-local function statsSnapshot()
+local function getStats()
 	local ok, stats = pcall(function()
 		return require(ReplicatedStorage.ClientStatCache):Get()
 	end)
 	if not ok or type(stats) ~= "table" then
+		return nil
+	end
+	return stats
+end
+
+local function statsSnapshot()
+	local stats = getStats()
+	if not stats then
 		return nil
 	end
 	local eggs = {}
@@ -120,8 +142,8 @@ local function statsSnapshot()
 		end
 	end
 	local toyTime = nil
-	if type(stats.ToyTimes) == "table" then
-		toyTime = stats.ToyTimes[MACHINE_NAME]
+	if type(stats.ToyTimes) == "table" and machineName then
+		toyTime = stats.ToyTimes[machineName]
 	end
 	return {
 		Honey = stats.Honey,
@@ -158,14 +180,83 @@ local function printEggDiff(label, before, after)
 	return changed
 end
 
-local beforeToy = statsSnapshot()
-if beforeToy and beforeToy.ToyTime then
-	local cooldown = beforeToy.ToyTime - workspace:GetServerTimeNow()
-	print(("cooldown_before=%.0fs ToyTime=%s"):format(cooldown, tostring(beforeToy.ToyTime)))
+-- Pick an unlocked, previously used, off-cooldown machine, cheapest first.
+local stats = getStats()
+local toyTimes = if stats and type(stats.ToyTimes) == "table" then stats.ToyTimes else {}
+local now = Workspace:GetServerTimeNow()
+local toysFolder = Workspace:FindFirstChild("Toys")
+local best = nil
+for _, name in ipairs(MACHINE_NAMES) do
+	local toy = toysFolder and toysFolder:FindFirstChild(name)
+	if toy then
+		local gtInst = toy:FindFirstChild("GameType")
+		local gt = if gtInst then tostring(gtInst.Value) else FALLBACK_GAME_TYPES[name]
+		local info = gt and GameTypes[gt]
+		if info then
+			local last = toyTimes[name]
+			local cooldown = info.Cooldown
+			local cdInst = toy:FindFirstChild("Cooldown")
+			if cdInst and cdInst:IsA("NumberValue") then
+				cooldown = cdInst.Value
+			end
+			local elapsed = if last then now - last else math.huge
+			local remaining = if last then math.max(0, cooldown - elapsed) else 0
+			local busy = false
+			local busyInst = toy:FindFirstChild("Busy")
+			if busyInst and busyInst:IsA("BoolValue") then
+				busy = busyInst.Value
+			end
+			print(("candidate %s type=%s cost=%s last=%s cd=%s remaining=%.0fs busy=%s"):format(
+				name,
+				tostring(gt),
+				tostring(info.PlayCost),
+				tostring(last),
+				tostring(cooldown),
+				remaining,
+				tostring(busy)
+			))
+			if not busy and last ~= nil and remaining <= 1 then
+				local cost = info.PlayCost or 0
+				if not best or cost < best.cost then
+					best = { name = name, gameType = gt, info = info, cost = cost }
+				end
+			end
+		end
+	end
 end
 
-print("firing raw ToyEvent for", MACHINE_NAME)
-ToyEvent:FireServer(MACHINE_NAME)
+if not best then
+	print("no off-cooldown Memory Match machine with prior usage; aborting.")
+	if packConnection then
+		packConnection:Disconnect()
+	end
+	if alertConnection then
+		alertConnection:Disconnect()
+	end
+	mmConnection:Disconnect()
+	return
+end
+
+machineName = best.name
+gameType = best.gameType
+typeInfo = GameTypes[gameType]
+numTiles = typeInfo.NumRows * typeInfo.NumCols
+print(("selected %s type=%s cost=%s tiles=%d chances=%d"):format(
+	machineName,
+	gameType,
+	tostring(best.cost),
+	numTiles,
+	typeInfo.Chances
+))
+
+local beforeToy = statsSnapshot()
+if beforeToy and beforeToy.ToyTime then
+	local remaining = math.max(0, typeInfo.Cooldown - (now - beforeToy.ToyTime))
+	print(("remaining_before=%.0fs ToyTime=%s"):format(remaining, tostring(beforeToy.ToyTime)))
+end
+
+print("firing raw ToyEvent for", machineName)
+ToyEvent:FireServer(machineName)
 task.wait(1.0)
 
 local afterToy = statsSnapshot()
@@ -193,7 +284,7 @@ end
 local beforeGame = statsSnapshot()
 print("ToyEvent accepted; starting board")
 
-fire("Start", { GameType = GAME_TYPE })
+fire("Start", { GameType = gameType })
 task.wait(0.75)
 
 local matched = {}
@@ -235,7 +326,7 @@ local function findKnownMatch(tileType, exclude)
 end
 
 for pairIndex = 1, MAX_PAIRS do
-	if matchedCount > 0 and pairIndex > 3 then
+	if matchedCount > 0 and pairIndex > typeInfo.Chances then
 		break
 	end
 
@@ -335,7 +426,7 @@ print(("RevealAll done reveals=%d"):format(revealCount))
 task.wait(1.3)
 fire("Finish")
 print("Finish sent; waiting for payout")
-task.wait(3.0)
+task.wait(3.5)
 
 local afterGame = statsSnapshot()
 local gotReward = printEggDiff("GAME", beforeGame, afterGame)
