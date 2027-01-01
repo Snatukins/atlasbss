@@ -7,7 +7,7 @@ local ReplicatedStorage = game:GetService("ReplicatedStorage")
 local EventsFolder = ReplicatedStorage.Events
 local MemoryMatchEvent = EventsFolder:WaitForChild("MemoryMatchEvent")
 local Manager = require(ReplicatedStorage.MemoryMatchManager)
-local GameTypes = require(ReplicatedStorage.MemoryMatchGameTypes")
+local GameTypes = require(ReplicatedStorage.MemoryMatchGameTypes)
 
 local MACHINE_NAME = "Memory Match"
 local GAME_TYPE = "Basic"
@@ -97,8 +97,22 @@ for i = 1, MAX_PICKS - 1, 2 do
 end
 print(("answered=%d/%d pairs: %s"):format(got, MAX_PICKS, table.concat(pairsParts, " ")))
 
+fire("RevealAll")
+waitFor(function()
+	local count = 0
+	for _ in pairs(revealed) do
+		count += 1
+	end
+	return count >= numTiles
+end, 2.0)
+local boardParts = {}
+for index = 1, numTiles do
+	boardParts[index] = ("%d=%s"):format(index, tostring(revealed[index]))
+end
+print("board:", table.concat(boardParts, ","))
+
 fire("Finish")
 task.wait(2.0)
-print("cap test done; revealed", got, "tiles before Finish")
+print("cap test done; revealed", got, "picks before Finish")
 
 mmConnection:Disconnect()
